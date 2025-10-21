@@ -81,7 +81,15 @@ class NMT(nn.Module):
         ###     Dropout Layer:
         ###         https://pytorch.org/docs/stable/generated/torch.nn.Dropout.html
 
-
+        self.post_embed_cnn = nn.Conv1d(embed_size, embed_size, kernel_size=2, padding='same')
+        self.encoder = nn.LSTM(embed_size, hidden_size, bidirectional=True)
+        self.decoder = nn.LSTMCell(embed_size + hidden_size, hidden_size)
+        self.h_projection = nn.Linear(hidden_size * 2, hidden_size, bias=False)
+        self.c_projection = nn.Linear(hidden_size * 2, hidden_size, bias=False)
+        self.att_projection = nn.Linear(hidden_size * 2, hidden_size, bias=False)
+        self.combined_output_projection = nn.Linear(hidden_size * 3, hidden_size, bias=False)
+        self.target_vocab_projection = nn.Linear(hidden_size, len(vocab.tgt), bias=False)
+        self.dropout = nn.Dropout(dropout_rate)
 
         ### END YOUR CODE
 
@@ -175,12 +183,29 @@ class NMT(nn.Module):
         ###         https://pytorch.org/docs/stable/generated/torch.cat.html
         ###     Tensor Permute:
         ###         https://pytorch.org/docs/stable/generated/torch.permute.html
+        
+        # (src_len, b, e)
+        X = self.model_embeddings.source(source_padded)
+        # (src_len, b, e) -> (b, e, src_len)
+        X = self.post_embed_cnn(torch.permute(X, (1, 2, 0)))
+        # (b, e, src_len) -> (src_len, b, e)
+        X = torch.permute(X, (2, 0, 1))
 
+        # (src_len, b, h*2), (2, b, h), (2, b, h)
+        enc_hiddens, (last_hidden, last_cell) = self.encoder(pack_padded_sequence(X, source_lengths))
+        enc_hiddens, _ = pad_packed_sequence(enc_hiddens)
+        # (src_len, b, h*2) -> (b, src_len, h*2)
+        enc_hiddens = torch.permute(enc_hiddens, (1, 0, 2))
 
+        # (b, h*2)
+        init_decoder_hidden = torch.cat([last_hidden[0], last_hidden[1]], dim=1)
+        # (b, h)
+        init_decoder_hidden = self.h_projection(init_decoder_hidden)
 
+        init_decoder_cell = torch.cat([last_cell[0], last_cell[1]], dim=1)
+        init_decoder_cell = self.c_projection(init_decoder_cell)
 
-
-
+        dec_init_state = (init_decoder_hidden, init_decoder_cell)
 
         ### END YOUR CODE
 
@@ -211,6 +236,7 @@ class NMT(nn.Module):
 
         # Initialize previous combined output vector o_{t-1} as zero
         batch_size = enc_hiddens.size(0)
+        # (b, h)
         o_prev = torch.zeros(batch_size, self.hidden_size, device=self.device)
 
         # Initialize a list we will use to collect the combined output o_t on each step
@@ -252,11 +278,25 @@ class NMT(nn.Module):
         ###     Tensor Stacking:
         ###         https://pytorch.org/docs/stable/generated/torch.stack.html
 
+        # (b, src_len, h)
+        enc_hiddens_proj = self.att_projection(enc_hiddens)
 
+        # (tgt_len, b, e)
+        Y = self.model_embeddings.target(target_padded)
 
+        for Y_t in torch.split(Y, 1, dim=0):
+            # (b, e)
+            Y_t = torch.squeeze(Y_t, dim=0)
+            # (b, h + e)
+            Ybar_t = torch.cat([Y_t, o_prev], dim=1)
+            # (b, h)
+            dec_state, o_t, enc_hiddens = self.step(Ybar_t, dec_state, enc_hiddens, enc_hiddens_proj, enc_masks)
+            combined_outputs.append(o_t)
+            o_prev = o_t
 
-
-
+        # (tgt_len, b, h)
+        combined_outputs = torch.stack(combined_outputs)
+        
         ### END YOUR CODE
 
         return combined_outputs
@@ -313,6 +353,10 @@ class NMT(nn.Module):
         ###     Tensor Squeeze:
         ###         https://pytorch.org/docs/stable/generated/torch.squeeze.html
 
+        dec_state = self.decoder(Ybar_t, dec_state)
+        dec_hidden, dec_cell = dec_state
+        # (b, 1, h) x (b, h, src_len) = (b, 1, src_len) -> (b, src_len)
+        e_t = torch.bmm(dec_hidden.unsqueeze(1), enc_hiddens_proj.permute(0, 2, 1)).squeeze(1)
 
         ### END YOUR CODE
 
@@ -347,6 +391,14 @@ class NMT(nn.Module):
         ###     Tanh:
         ###         https://pytorch.org/docs/stable/generated/torch.tanh.html
 
+        alpha_t = F.softmax(e_t, dim=1)
+        # (b, 1, src_len) x (b, src_len, 2h) = (b, 1, 2h) -> (b, 2h)
+        a_t = torch.bmm(alpha_t.unsqueeze(1), enc_hiddens).squeeze(1)
+        # (b, 3h)
+        U_t = torch.cat([dec_hidden, a_t], dim=1)
+        # (b, h)
+        V_t = self.combined_output_projection(U_t)
+        O_t = self.dropout(torch.tanh(V_t))
 
         ### END YOUR CODE
 
